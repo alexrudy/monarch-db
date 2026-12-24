@@ -1,6 +1,7 @@
 use camino::Utf8PathBuf;
 use monarch_db::{ConnectionConfiguration, MonarchConfiguration, MonarchDB};
-use std::process;
+use rusqlite::{Connection, OpenFlags};
+use std::{path::Path, process};
 
 fn main() {
     if let Err(e) = run() {
@@ -146,55 +147,28 @@ fn version_command(
 
     println!("Available migrations: {available_migrations}");
 
-    let connection_config = if sqlite_url == ":memory:" {
-        ConnectionConfiguration { database: None }
+    // Open read-only so that checking the version never creates or migrates a database.
+    let current_version = if sqlite_url == ":memory:" || !Path::new(sqlite_url).try_exists()? {
+        0
     } else {
-        ConnectionConfiguration {
-            database: Some(Utf8PathBuf::from(sqlite_url)),
-        }
+        let connection = Connection::open_with_flags(sqlite_url, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        monarch_db.schema_version(&connection)?
     };
 
-    // Check if database exists and has version table
-    let connection = match monarch_db.create_connection(&connection_config) {
-        Ok(conn) => conn,
-        Err(e) => {
-            eprintln!("Failed to connect to database: {e}");
-            println!("Current schema version: 0 (database not initialized)");
-            return Ok(());
-        }
-    };
-
-    // Query current version
-    let mut stmt = connection
-        .prepare("SELECT version FROM monarch_db_schema_version WHERE monarch_schema = ?1")?;
-    let current_version: Result<u32, _> = stmt.query_row([app_name], |row| row.get(0));
-
-    match current_version {
-        Ok(version) => {
-            println!("Current schema version: {version}");
-            if version < available_migrations {
-                println!(
-                    "Migrations pending: {} -> {} ({} new migration(s))",
-                    version,
-                    available_migrations,
-                    available_migrations - version
-                );
-            } else if version == available_migrations {
-                println!("Database is up to date.");
-            } else {
-                println!(
-                    "Warning: Current version ({version}) is higher than available migrations ({available_migrations})"
-                );
-            }
-        }
-        Err(_) => {
-            println!("Current schema version: 0 (schema not initialized for this app)");
-            if available_migrations > 0 {
-                println!(
-                    "Migrations pending: 0 -> {available_migrations} ({available_migrations} new migration(s))"
-                );
-            }
-        }
+    println!("Current schema version: {current_version}");
+    if current_version < available_migrations {
+        println!(
+            "Migrations pending: {} -> {} ({} new migration(s))",
+            current_version,
+            available_migrations,
+            available_migrations - current_version
+        );
+    } else if current_version == available_migrations {
+        println!("Database is up to date.");
+    } else {
+        println!(
+            "Warning: Current version ({current_version}) is higher than available migrations ({available_migrations})"
+        );
     }
 
     Ok(())
