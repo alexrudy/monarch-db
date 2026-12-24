@@ -3,7 +3,6 @@
 
 [advisories]
 yanked = "warn"
-ignore = ["RUSTSEC-2026-0459"]
 
 [licenses]
 allow = [

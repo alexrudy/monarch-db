@@ -1,6 +1,0 @@
-[advisories]
-ignore = ["RUSTSEC-2026-0459"]
-warn_unused_ignores = false
-
-[yanked]
-enabled = false
