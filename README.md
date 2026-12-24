@@ -211,6 +211,23 @@ let current_version = monarch_db.current_version();
 println!("Database schema is at version: {}", current_version);
 ```
 
+### Newer Databases
+
+If a database has had more migrations applied than your application knows about, it was likely
+written by a newer version of the application. Opening it fails with `Error::SchemaTooNew` and
+leaves the schema untouched.
+
+```rust
+match monarch_db.create_connection(&connection_config) {
+    Err(monarch_db::Error::SchemaTooNew { found, supported, .. }) => {
+        eprintln!("Database version {found} is newer than {supported}. Please upgrade.");
+    }
+    result => {
+        let connection = result?;
+    }
+}
+```
+
 ### Applying Migrations to Existing Connections
 
 You can apply migrations to an existing connection:

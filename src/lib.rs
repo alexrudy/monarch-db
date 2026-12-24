@@ -95,9 +95,16 @@
 //!
 //! - [`MonarchDB`] - Main migration manager that applies schema changes
 //! - [`Migrations`] - Helper for applying migrations to database connections
+//! - [`Error`] - Why a database could not be opened or migrated
+//!
+//! ## Newer Databases
+//!
+//! A database that has had more migrations applied than this [`MonarchDB`] knows about was
+//! likely written by a newer version of the application. Migrating it fails with
+//! [`Error::SchemaTooNew`] and leaves the schema untouched.
 //!
 
-use std::{borrow::Cow, collections::BTreeMap, io};
+use std::{borrow::Cow, collections::BTreeMap, fmt, io};
 
 use camino::Utf8PathBuf;
 use rusqlite::Connection;
@@ -105,6 +112,55 @@ use rusqlite::Connection;
 type Migration = Cow<'static, str>;
 
 const VERSION_TABLE: &str = "monarch_db_schema_version";
+
+/// An error from opening or migrating a database.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Error {
+    /// SQLite reported an error.
+    Sqlite(rusqlite::Error),
+    /// The database has had more migrations applied than are known.
+    SchemaTooNew {
+        /// The name of the database schema.
+        name: String,
+        /// The schema version recorded in the database.
+        found: u32,
+        /// The latest schema version that is known.
+        supported: u32,
+    },
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Sqlite(error) => error.fmt(f),
+            Error::SchemaTooNew {
+                name,
+                found,
+                supported,
+            } => write!(
+                f,
+                "schema {name} is at version {found}, but the latest supported version is {supported}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            // Display already shows the SQLite message, so skip to its cause.
+            Error::Sqlite(error) => error.source(),
+            Error::SchemaTooNew { .. } => None,
+        }
+    }
+}
+
+impl From<rusqlite::Error> for Error {
+    fn from(error: rusqlite::Error) -> Self {
+        Error::Sqlite(error)
+    }
+}
 
 /// Configuration for opening a new SQLite database connection.
 ///
@@ -181,8 +237,13 @@ impl MonarchDB {
     ///
     /// # Returns
     ///
-    /// Returns a `rusqlite::Result<Connection>` with migrations applied on success.
-    pub fn open_in_memory(&self) -> rusqlite::Result<Connection> {
+    /// Returns the connection with migrations applied on success.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::SchemaTooNew`] if the database is newer than the known migrations,
+    /// or [`Error::Sqlite`] if SQLite fails.
+    pub fn open_in_memory(&self) -> Result<Connection, Error> {
         let connection = Connection::open_in_memory()?;
         self.migrate(connection)
     }
@@ -236,6 +297,16 @@ impl MonarchDB {
         self.migrations.len() as u32
     }
 
+    /// Returns the schema version recorded in the database, without changing the database.
+    ///
+    /// A database that has never been migrated is at version 0.
+    pub fn schema_version(&self, connection: &Connection) -> rusqlite::Result<u32> {
+        if !has_version_table(connection)? {
+            return Ok(0);
+        }
+        Ok(query_schema_version(connection, &self.name)?.unwrap_or(0))
+    }
+
     fn get_migration(&self, version: u32) -> Option<&str> {
         self.migrations
             .get(version as usize)
@@ -255,11 +326,16 @@ impl MonarchDB {
     ///
     /// # Returns
     ///
-    /// Returns a `rusqlite::Result<Connection>` with migrations applied on success.
+    /// Returns the connection with migrations applied on success.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::SchemaTooNew`] if the database is newer than the known migrations,
+    /// or [`Error::Sqlite`] if SQLite fails.
     pub fn create_connection(
         &self,
         configuration: &ConnectionConfiguration,
-    ) -> rusqlite::Result<Connection> {
+    ) -> Result<Connection, Error> {
         let connection = if let Some(path) = configuration.database.as_deref() {
             Connection::open(path)?
         } else {
@@ -281,7 +357,12 @@ impl MonarchDB {
     /// # Returns
     ///
     /// Returns the connection with migrations applied on success.
-    pub fn migrate(&self, mut connection: Connection) -> rusqlite::Result<Connection> {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::SchemaTooNew`] if the database is newer than the known migrations,
+    /// or [`Error::Sqlite`] if SQLite fails.
+    pub fn migrate(&self, mut connection: Connection) -> Result<Connection, Error> {
         let migrations = Migrations {
             connection: &mut connection,
             monarch: self,
@@ -320,9 +401,10 @@ impl<'c> Migrations<'c> {
     ///
     /// # Returns
     ///
-    /// Returns `Ok(())` on success, or a `rusqlite::Error` if any operation fails.
+    /// Returns `Ok(())` on success, [`Error::SchemaTooNew`] if the database is newer than the
+    /// known migrations, or [`Error::Sqlite`] if SQLite fails.
     #[tracing::instrument(level = "trace", skip_all, fields(monarch=%self.monarch.name))]
-    pub fn prepare(self) -> rusqlite::Result<()> {
+    pub fn prepare(self) -> Result<(), Error> {
         if self.monarch.enable_foreign_keys {
             tracing::trace!("Set foreign keys");
             self.connection.pragma_update(None, "foreign_keys", true)?;
@@ -331,9 +413,18 @@ impl<'c> Migrations<'c> {
         Ok(())
     }
 
-    fn migrate(self) -> rusqlite::Result<()> {
+    fn migrate(self) -> Result<(), Error> {
         let tx = self.connection.transaction()?;
         let mut version = select_schema_version(&tx, &self.monarch.name)?;
+
+        // Returning drops the transaction, which rolls it back.
+        if version > self.monarch.current_version() {
+            return Err(Error::SchemaTooNew {
+                name: self.monarch.name.to_string(),
+                found: version,
+                supported: self.monarch.current_version(),
+            });
+        }
 
         while version < self.monarch.current_version() {
             let query = self
@@ -366,34 +457,29 @@ fn insert_initial_schema_version(connection: &Connection, name: &str) -> rusqlit
     Ok(())
 }
 
-fn select_schema_version(connection: &Connection, name: &str) -> rusqlite::Result<u32> {
+fn has_version_table(connection: &Connection) -> rusqlite::Result<bool> {
     let mut stmt = connection.prepare("SELECT name FROM sqlite_master WHERE name = :table")?;
+    stmt.exists(&[(":table", VERSION_TABLE)])
+}
 
-    let has_version_tbl: Option<Result<String, _>> = stmt
-        .query_map(&[(":table", VERSION_TABLE)], |row| row.get(0))?
-        .next();
-
-    match has_version_tbl {
-        Some(Ok(_)) => {}
-        Some(Err(error)) => {
-            return Err(error);
-        }
-        None => {
-            tracing::trace!("Create schema version table {VERSION_TABLE}");
-            create_schema_version_table(connection)?;
-            insert_initial_schema_version(connection, name)?;
-            return Ok(0u32);
-        }
-    };
-
+fn query_schema_version(connection: &Connection, name: &str) -> rusqlite::Result<Option<u32>> {
     let mut stmt = connection.prepare(&format!(
         "SELECT version FROM {VERSION_TABLE} WHERE monarch_schema = :name"
     ))?;
-    let version: Option<u32> = stmt
-        .query_map(&[(":name", name)], |row| row.get::<_, u32>(0))?
+    stmt.query_map(&[(":name", name)], |row| row.get::<_, u32>(0))?
         .next()
-        .transpose()?;
-    if let Some(version) = version {
+        .transpose()
+}
+
+fn select_schema_version(connection: &Connection, name: &str) -> rusqlite::Result<u32> {
+    if !has_version_table(connection)? {
+        tracing::trace!("Create schema version table {VERSION_TABLE}");
+        create_schema_version_table(connection)?;
+        insert_initial_schema_version(connection, name)?;
+        return Ok(0);
+    }
+
+    if let Some(version) = query_schema_version(connection, name)? {
         tracing::trace!(%version, "Get schema version");
         Ok(version)
     } else {
@@ -447,7 +533,7 @@ mod tests {
     }
 
     #[test]
-    fn test_open_in_memory_with_static_migrations() -> rusqlite::Result<()> {
+    fn test_open_in_memory_with_static_migrations() -> Result<(), Error> {
         let config = StaticMonarchConfiguration {
             name: "test_memory_db",
             enable_foreign_keys: true,
@@ -477,7 +563,7 @@ mod tests {
     }
 
     #[test]
-    fn test_create_connection_with_static_migrations() -> rusqlite::Result<()> {
+    fn test_create_connection_with_static_migrations() -> Result<(), Error> {
         let config = StaticMonarchConfiguration {
             name: "test_file_db",
             enable_foreign_keys: false,
@@ -511,7 +597,7 @@ mod tests {
     }
 
     #[test]
-    fn test_migration_versioning() -> rusqlite::Result<()> {
+    fn test_migration_versioning() -> Result<(), Error> {
         let config = StaticMonarchConfiguration {
             name: "versioning_test",
             enable_foreign_keys: false,
@@ -537,6 +623,54 @@ mod tests {
             assert!(table_exists, "Table {table_name} should exist");
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_newer_database_is_rejected() -> Result<(), Error> {
+        let newer: MonarchDB = StaticMonarchConfiguration {
+            name: "newer_test",
+            enable_foreign_keys: false,
+            migrations: [
+                "CREATE TABLE v1_table (id INTEGER PRIMARY KEY);",
+                "CREATE TABLE v2_table (id INTEGER PRIMARY KEY);",
+            ],
+        }
+        .into();
+        let older: MonarchDB = StaticMonarchConfiguration {
+            name: "newer_test",
+            enable_foreign_keys: false,
+            migrations: ["CREATE TABLE v1_table (id INTEGER PRIMARY KEY);"],
+        }
+        .into();
+
+        let mut connection = newer.open_in_memory()?;
+        let result = older.migrations(&mut connection).prepare();
+
+        assert!(matches!(
+            result,
+            Err(Error::SchemaTooNew {
+                found: 2,
+                supported: 1,
+                ..
+            })
+        ));
+        assert_eq!(older.schema_version(&connection)?, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn test_schema_version_does_not_write() -> Result<(), Error> {
+        let monarch_db: MonarchDB = StaticMonarchConfiguration {
+            name: "read_test",
+            enable_foreign_keys: false,
+            migrations: ["CREATE TABLE v1_table (id INTEGER PRIMARY KEY);"],
+        }
+        .into();
+        let connection = Connection::open_in_memory()?;
+
+        assert_eq!(monarch_db.schema_version(&connection)?, 0);
+        assert!(!has_version_table(&connection)?);
         Ok(())
     }
 }
