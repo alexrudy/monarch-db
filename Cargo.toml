@@ -8,7 +8,7 @@ rust-version = "1.87"
 
 [dependencies]
 camino = { version = "1", features = ["serde1"] }
-rusqlite = { version = "0.37" }
+rusqlite = { version = "0.40" }
 serde = { version = "1", features = ["derive"], optional = true }
 tracing = "0.1"
 
