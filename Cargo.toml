@@ -4,11 +4,11 @@ version = "0.1.1"
 edition = "2024"
 description = "A simple SQLite DB Migration system"
 license = "MIT"
-rust-version = "1.87"
+rust-version = "1.89"
 
 [dependencies]
 camino = { version = "1", features = ["serde1"] }
-rusqlite = { version = "0.37" }
+rusqlite = { version = "0.41" }
 serde = { version = "1", features = ["derive"], optional = true }
 tracing = "0.1"
 
