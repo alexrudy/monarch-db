@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0](https://github.com/alexrudy/monarch-db/compare/v0.1.1...v0.2.0) - 2026-12-24
+
+### Added
+
+- [**breaking**] reject databases newer than known migrations
+
+### Other
+
+- Bump rusqlite from 0.41.1 to 0.44.0
+- Only build on ubuntu
+- Upgrade rusqlite again
+- Configure cargo-audit
+- Allow for CVE in SQLite
+- Add dependabot configuration
+- Upgrade dependencies
+
 ## [0.1.1](https://github.com/alexrudy/monarch-db/compare/v0.1.0...v0.1.1) - 2025-07-13
 
 ### Other
