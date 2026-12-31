@@ -239,6 +239,27 @@ let raw_connection = Connection::open("./my_app.db")?;
 let migrated_connection = monarch_db.migrations(raw_connection)?;
 ```
 
+### Backing Up Before Migrating
+
+Monarch-DB can copy a database file before it applies migrations to it:
+
+```rust
+use monarch_db::{Backup, MonarchDB};
+
+let monarch_db = MonarchDB::from(config).with_backup(Backup::beside_database().keep(3));
+```
+
+A backup is made only when migrations are pending, and goes beside the database with a name such as
+`my_app.db.my_app.v3.bak`, for the schema `my_app` at version 3. If the backup fails, the migration
+does not run. `keep` deletes all but the most recent backups; without it, every backup is kept.
+
+A failed migration is rolled back without needing a backup. The backup is for undoing one that
+succeeded. To restore it, stop the application, delete the database along with any `-wal` and `-shm`
+files beside it, and copy the backup into its place. Anything written since the migration is lost.
+
+Backups have the same permissions as the database. They are on the same disk, so they don't replace
+regular backups kept elsewhere.
+
 ## Command Line Interface
 
 Monarch-DB includes a command-line tool for running migrations outside of your application code.
