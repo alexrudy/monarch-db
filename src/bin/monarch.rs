@@ -118,6 +118,8 @@ fn migrate_command(
 
     if final_version == total_migrations {
         println!("Database is up to date.");
+    } else if final_version > total_migrations {
+        println!("Database is newer than the available migrations, but compatible with them.");
     } else {
         println!("Applied {final_version} new migration(s)");
     }

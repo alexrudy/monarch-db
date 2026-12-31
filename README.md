@@ -215,7 +215,8 @@ println!("Database schema is at version: {}", current_version);
 
 If a database has had more migrations applied than your application knows about, it was likely
 written by a newer version of the application. Opening it fails with `Error::SchemaTooNew` and
-leaves the schema untouched.
+leaves the schema untouched, unless the newer migrations are marked as
+[compatible](#compatible-migrations).
 
 ```rust
 match monarch_db.create_connection(&connection_config) {
@@ -227,6 +228,29 @@ match monarch_db.create_connection(&connection_config) {
     }
 }
 ```
+
+### Compatible Migrations
+
+An older version of an application can often go on using a database that a newer one migrated, for
+example after rolling back a deployment. Begin a migration with this comment to allow it:
+
+```sql
+-- monarch: compatible
+ALTER TABLE users ADD COLUMN nickname TEXT;
+```
+
+The older version then opens the database as it is, as long as every migration it doesn't know
+about has the comment. One without it is treated as incompatible.
+
+Mark a migration only if older versions can still read **and write** the database:
+
+- Usually compatible: a new table, an index that is not unique, or a new column that is nullable or
+  has a default.
+- Not compatible: a column or table renamed or removed, a new constraint, or a new kind of stored
+  value that older versions would fail to read.
+
+The version that migrates the database records what is compatible in it. The older version must use
+a Monarch-DB release that supports this, but doesn't need to know about the newer migrations.
 
 ### Applying Migrations to Existing Connections
 
