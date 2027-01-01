@@ -8,14 +8,11 @@ evolution in Rust applications.
 
 ## Installation
 
-Add this to your `Cargo.toml`:
-
-```toml
-[dependencies]
-monarch-db = "0.1"
+```bash
+cargo add monarch-db
 
 # Optional: Enable serde support for configuration
-monarch-db = { version = "0.1", features = ["serde"] }
+cargo add monarch-db --features serde
 ```
 
 ## Quick Start
@@ -260,7 +257,7 @@ You can apply migrations to an existing connection:
 use rusqlite::Connection;
 
 let raw_connection = Connection::open("./my_app.db")?;
-let migrated_connection = monarch_db.migrations(raw_connection)?;
+let migrated_connection = monarch_db.migrate(raw_connection)?;
 ```
 
 ### Backing Up Before Migrating
