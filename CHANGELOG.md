@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1](https://github.com/alexrudy/monarch-db/compare/v0.2.0...v0.2.1) - 2027-01-01
+
+### Added
+
+- let older builds use databases with compatible migrations
+- back up databases before migrating them
+
+### Other
+
+- Merge pull request #7 from alexrudy/feature/backup-before-migrating
+
 ## [0.2.0](https://github.com/alexrudy/monarch-db/compare/v0.1.1...v0.2.0) - 2026-12-24
 
 ### Added
