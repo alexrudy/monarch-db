@@ -95,6 +95,7 @@
 //!
 //! - [`MonarchDB`] - Main migration manager that applies schema changes
 //! - [`Migrations`] - Helper for applying migrations to database connections
+//! - [`Backup`] - Whether to copy a database before migrating it
 //! - [`Error`] - Why a database could not be opened or migrated
 //!
 //! ## Newer Databases
@@ -118,10 +119,14 @@
 
 mod compatibility;
 
-use std::{borrow::Cow, collections::BTreeMap, fmt, io};
+use std::{borrow::Cow, collections::BTreeMap, fmt, io, path::PathBuf};
 
 use camino::Utf8PathBuf;
-use rusqlite::Connection;
+use rusqlite::{Connection, TransactionBehavior};
+
+mod backup;
+
+pub use backup::Backup;
 
 type Migration = Cow<'static, str>;
 
@@ -143,6 +148,13 @@ pub enum Error {
         /// The latest schema version that is known.
         supported: u32,
     },
+    /// The database could not be backed up, so it was not migrated.
+    Backup {
+        /// The database file, or an empty path if it is not known.
+        database: PathBuf,
+        /// Why the backup failed.
+        cause: Box<dyn std::error::Error + Send + Sync>,
+    },
 }
 
 impl fmt::Display for Error {
@@ -157,6 +169,11 @@ impl fmt::Display for Error {
                 f,
                 "schema {name} is at version {found}, but the latest supported version is {supported}"
             ),
+            Error::Backup { database, cause } => write!(
+                f,
+                "could not back up {} before migrating: {cause}",
+                database.display()
+            ),
         }
     }
 }
@@ -164,8 +181,9 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            // Display already shows the SQLite message, so skip to its cause.
+            // Display already shows these messages, so skip to their causes.
             Error::Sqlite(error) => error.source(),
+            Error::Backup { cause, .. } => cause.source(),
             Error::SchemaTooNew { .. } => None,
         }
     }
@@ -232,6 +250,7 @@ impl<const N: usize> From<StaticMonarchConfiguration<N>> for MonarchDB {
                 .iter()
                 .map(|q| Cow::Borrowed(*q))
                 .collect(),
+            backup: None,
         }
     }
 }
@@ -242,6 +261,7 @@ pub struct MonarchDB {
     name: Cow<'static, str>,
     enable_foreign_keys: bool,
     migrations: Vec<Migration>,
+    backup: Option<Backup>,
 }
 
 impl MonarchDB {
@@ -298,7 +318,31 @@ impl MonarchDB {
             name: configuration.name.into(),
             enable_foreign_keys: configuration.enable_foreign_keys,
             migrations: migrations.into_values().collect(),
+            backup: None,
         })
+    }
+
+    /// Backs up each database file before applying migrations to it.
+    ///
+    /// Without this, databases are migrated without a backup. See [`Backup`] for when a backup
+    /// is made and where it goes.
+    ///
+    /// The backup is read through a second connection, so migrating fails if the first has
+    /// exclusive access to the database, as with `PRAGMA locking_mode = EXCLUSIVE`.
+    ///
+    /// ```rust
+    /// use monarch_db::{Backup, MonarchDB, StaticMonarchConfiguration};
+    ///
+    /// let monarch_db = MonarchDB::from(StaticMonarchConfiguration {
+    ///     name: "my_app",
+    ///     enable_foreign_keys: true,
+    ///     migrations: ["CREATE TABLE users (id INTEGER PRIMARY KEY);"],
+    /// })
+    /// .with_backup(Backup::beside_database().keep(3));
+    /// ```
+    pub fn with_backup(mut self, backup: Backup) -> Self {
+        self.backup = Some(backup);
+        self
     }
 
     /// Returns the current schema version, which is the number of migrations available.
@@ -351,7 +395,8 @@ impl MonarchDB {
     /// # Errors
     ///
     /// Returns [`Error::SchemaTooNew`] if the database is newer than the known migrations,
-    /// or [`Error::Sqlite`] if SQLite fails.
+    /// [`Error::Backup`] if a backup was asked for and failed, or [`Error::Sqlite`] if SQLite
+    /// fails.
     pub fn create_connection(
         &self,
         configuration: &ConnectionConfiguration,
@@ -381,7 +426,8 @@ impl MonarchDB {
     /// # Errors
     ///
     /// Returns [`Error::SchemaTooNew`] if the database is newer than the known migrations,
-    /// or [`Error::Sqlite`] if SQLite fails.
+    /// [`Error::Backup`] if a backup was asked for and failed, or [`Error::Sqlite`] if SQLite
+    /// fails.
     pub fn migrate(&self, mut connection: Connection) -> Result<Connection, Error> {
         let migrations = Migrations {
             connection: &mut connection,
@@ -422,7 +468,8 @@ impl<'c> Migrations<'c> {
     /// # Returns
     ///
     /// Returns `Ok(())` on success, [`Error::SchemaTooNew`] if the database is newer than the
-    /// known migrations, or [`Error::Sqlite`] if SQLite fails.
+    /// known migrations, [`Error::Backup`] if a backup was asked for and failed, or
+    /// [`Error::Sqlite`] if SQLite fails.
     #[tracing::instrument(level = "trace", skip_all, fields(monarch=%self.monarch.name))]
     pub fn prepare(self) -> Result<(), Error> {
         if self.monarch.enable_foreign_keys {
@@ -434,7 +481,12 @@ impl<'c> Migrations<'c> {
     }
 
     fn migrate(self) -> Result<(), Error> {
-        let tx = self.connection.transaction()?;
+        // A backup must see everything committed before the migration, so lock out writers first.
+        let behavior = match self.monarch.backup {
+            Some(_) => TransactionBehavior::Immediate,
+            None => TransactionBehavior::Deferred,
+        };
+        let tx = self.connection.transaction_with_behavior(behavior)?;
         let mut version = select_schema_version(&tx, &self.monarch.name)?;
 
         // Returning drops the transaction, which rolls it back.
@@ -453,6 +505,12 @@ impl<'c> Migrations<'c> {
                 found: version,
                 supported: self.monarch.current_version(),
             });
+        }
+
+        if version < self.monarch.current_version()
+            && let Some(backup) = &self.monarch.backup
+        {
+            backup.create(&tx, &self.monarch.name, version)?;
         }
 
         while version < self.monarch.current_version() {
