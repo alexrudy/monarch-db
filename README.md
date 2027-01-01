@@ -281,6 +281,18 @@ files beside it, and copy the backup into its place. Anything written since the 
 Backups have the same permissions as the database. They are on the same disk, so they don't replace
 regular backups kept elsewhere.
 
+### Moving From `user_version`
+
+If an application already counts its migrations in SQLite's `user_version`, list those migrations
+first, in the same order, and ask Monarch-DB to carry on from the count:
+
+```rust
+let monarch_db = MonarchDB::from(config).with_user_version();
+```
+
+The migrations already applied don't run again. `user_version` is kept up to date, so rolling back
+to a build from before the move still works if it could use the schema.
+
 ## Command Line Interface
 
 Monarch-DB includes a command-line tool for running migrations outside of your application code.

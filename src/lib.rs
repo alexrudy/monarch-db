@@ -251,6 +251,7 @@ impl<const N: usize> From<StaticMonarchConfiguration<N>> for MonarchDB {
                 .map(|q| Cow::Borrowed(*q))
                 .collect(),
             backup: None,
+            user_version: false,
         }
     }
 }
@@ -262,6 +263,7 @@ pub struct MonarchDB {
     enable_foreign_keys: bool,
     migrations: Vec<Migration>,
     backup: Option<Backup>,
+    user_version: bool,
 }
 
 impl MonarchDB {
@@ -319,6 +321,7 @@ impl MonarchDB {
             enable_foreign_keys: configuration.enable_foreign_keys,
             migrations: migrations.into_values().collect(),
             backup: None,
+            user_version: false,
         })
     }
 
@@ -345,6 +348,20 @@ impl MonarchDB {
         self
     }
 
+    /// Keeps the schema version in SQLite's `user_version` too, and takes over from it.
+    ///
+    /// Use this to move a database whose migrations were counted in `user_version` to
+    /// Monarch-DB. Its first migrations must be the ones that were counted, in the same order,
+    /// and the ones already applied don't run again.
+    ///
+    /// `user_version` is written after each migration, so a build from before the move still
+    /// reads the version it expects. A database has only one `user_version`, so no more than
+    /// one schema in it can use this.
+    pub fn with_user_version(mut self) -> Self {
+        self.user_version = true;
+        self
+    }
+
     /// Returns the current schema version, which is the number of migrations available.
     ///
     /// This represents the latest version that the database schema can be migrated to.
@@ -360,10 +377,21 @@ impl MonarchDB {
     ///
     /// A database that has never been migrated is at version 0.
     pub fn schema_version(&self, connection: &Connection) -> rusqlite::Result<u32> {
-        if !has_version_table(connection)? {
-            return Ok(0);
+        let recorded = if has_version_table(connection)? {
+            query_schema_version(connection, &self.name)?.unwrap_or(0)
+        } else {
+            0
+        };
+        self.or_user_version(connection, recorded)
+    }
+
+    /// The later of `recorded` and `user_version`, if that is counted too.
+    fn or_user_version(&self, connection: &Connection, recorded: u32) -> rusqlite::Result<u32> {
+        if !self.user_version {
+            return Ok(recorded);
         }
-        Ok(query_schema_version(connection, &self.name)?.unwrap_or(0))
+        let counted: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        Ok(recorded.max(counted))
     }
 
     /// The fewest migrations a build may know and still use a database this one has migrated.
@@ -487,7 +515,8 @@ impl<'c> Migrations<'c> {
             None => TransactionBehavior::Deferred,
         };
         let tx = self.connection.transaction_with_behavior(behavior)?;
-        let mut version = select_schema_version(&tx, &self.monarch.name)?;
+        let recorded = select_schema_version(&tx, &self.monarch.name)?;
+        let mut version = self.monarch.or_user_version(&tx, recorded)?;
 
         // Returning drops the transaction, which rolls it back.
         if version > self.monarch.current_version() {
@@ -524,6 +553,9 @@ impl<'c> Migrations<'c> {
         }
 
         set_schema_version(&tx, &self.monarch.name, version)?;
+        if self.monarch.user_version {
+            tx.pragma_update(None, "user_version", version)?;
+        }
         compatibility::record(
             &tx,
             &self.monarch.name,
