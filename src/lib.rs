@@ -103,6 +103,20 @@
 //! likely written by a newer version of the application. Migrating it fails with
 //! [`Error::SchemaTooNew`] and leaves the schema untouched.
 //!
+//! The exception is when each migration it doesn't know about begins with the comment
+//! `-- monarch: compatible`. That says builds from before the migration can go on reading and
+//! writing the database, so they open it as it is:
+//!
+//! ```sql
+//! -- monarch: compatible
+//! ALTER TABLE users ADD COLUMN nickname TEXT;
+//! ```
+//!
+//! The build that migrates the database records this in it, so the older build needs a version
+//! of Monarch-DB that reads the record, but not the migrations.
+//!
+
+mod compatibility;
 
 use std::{borrow::Cow, collections::BTreeMap, fmt, io};
 
@@ -119,7 +133,8 @@ const VERSION_TABLE: &str = "monarch_db_schema_version";
 pub enum Error {
     /// SQLite reported an error.
     Sqlite(rusqlite::Error),
-    /// The database has had more migrations applied than are known.
+    /// The database has had more migrations applied than are known, and they are not all
+    /// marked as compatible.
     SchemaTooNew {
         /// The name of the database schema.
         name: String,
@@ -307,6 +322,11 @@ impl MonarchDB {
         Ok(query_schema_version(connection, &self.name)?.unwrap_or(0))
     }
 
+    /// The fewest migrations a build may know and still use a database this one has migrated.
+    fn oldest_compatible(&self) -> u32 {
+        compatibility::oldest_compatible(self.migrations.iter().map(|query| query.as_ref()))
+    }
+
     fn get_migration(&self, version: u32) -> Option<&str> {
         self.migrations
             .get(version as usize)
@@ -419,6 +439,15 @@ impl<'c> Migrations<'c> {
 
         // Returning drops the transaction, which rolls it back.
         if version > self.monarch.current_version() {
+            let oldest = compatibility::recorded(&tx, &self.monarch.name, version)?;
+            if oldest <= self.monarch.current_version() {
+                tracing::info!(
+                    version,
+                    known = self.monarch.current_version(),
+                    "Using a database from a newer version, which is compatible"
+                );
+                return Ok(());
+            }
             return Err(Error::SchemaTooNew {
                 name: self.monarch.name.to_string(),
                 found: version,
@@ -437,6 +466,12 @@ impl<'c> Migrations<'c> {
         }
 
         set_schema_version(&tx, &self.monarch.name, version)?;
+        compatibility::record(
+            &tx,
+            &self.monarch.name,
+            version,
+            self.monarch.oldest_compatible(),
+        )?;
         tx.commit()?;
         tracing::debug!("Migrations complete");
         Ok(())
