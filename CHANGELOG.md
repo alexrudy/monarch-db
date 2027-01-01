@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2](https://github.com/alexrudy/monarch-db/compare/v0.2.1...v0.2.2) - 2027-01-01
+
+### Added
+
+- take over from migrations counted in user_version
+
+### Other
+
+- install with cargo add and fix the migrate example ([#9](https://github.com/alexrudy/monarch-db/pull/9))
+
 ## [0.2.1](https://github.com/alexrudy/monarch-db/compare/v0.2.0...v0.2.1) - 2027-01-01
 
 ### Added
